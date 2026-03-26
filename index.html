@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Device Farm Gantry Simulator</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    canvas { image-rendering: pixelated; }
+    .gcode-line { transition: background-color 0.15s; }
+    .gcode-line.active { background-color: #e37900; }
+    .gcode-line.completed { color: #9ca3af; }
+    textarea { font-family: 'Courier New', monospace; font-size: 13px; }
+    .device-card { transition: box-shadow 0.2s, border-color 0.2s; }
+    .device-card.active-device { border-color: #eab308; box-shadow: 0 0 12px 2px rgba(250, 204, 21, 0.25), 0 0 0 2px rgba(250, 204, 21, 0.4); }
+  </style>
+</head>
+<body class="bg-gray-900 text-gray-100 min-h-screen">
+
+<div x-data="app()" x-init="init()" x-cloak class="flex flex-col h-screen">
+
+  <!-- Header -->
+  <header class="bg-gray-800 border-b border-gray-700 px-4 py-2 flex items-center justify-between shrink-0">
+    <div class="flex items-center gap-4">
+      <h1 class="text-xl font-bold text-orange-400">Device Farm Gantry</h1>
+      <!-- Status info (moved from canvas overlay) -->
+      <div class="flex items-center gap-3 text-xs border-l border-gray-600 pl-4">
+        <span>Stylus: <span class="text-blue-400" x-text="'(' + stylusPos.x + ', ' + stylusPos.y + ')'"></span></span>
+        <span>State: <span :class="simState === 'running' ? 'text-green-400' : simState === 'paused' ? 'text-yellow-400' : 'text-gray-400'" x-text="simState"></span></span>
+        <span x-show="activeDeviceName">Active: <span class="text-orange-400" x-text="activeDeviceName"></span></span>
+        <span x-show="clicking" class="text-red-400 font-bold">CLICKING</span>
+      </div>
+    </div>
+    <div class="flex items-center gap-4">
+      <label class="flex items-center gap-2 text-sm cursor-pointer">
+        <input type="checkbox" x-model="showTrail" class="accent-orange-500" />
+        <span>Trail</span>
+      </label>
+      <label class="flex items-center gap-2 text-sm" x-show="showTrail">
+        <span>Length:</span>
+        <input type="range" min="10" max="500" x-model.number="trailLength"
+               class="w-20 accent-orange-500" />
+        <span class="w-8 text-right" x-text="trailLength"></span>
+      </label>
+      <label class="flex items-center gap-2 text-sm">
+        <span>Speed:</span>
+        <input type="range" min="50" max="2000" step="50" x-model.number="velocity"
+               @input="updateVelocity()"
+               class="w-28 accent-orange-500" />
+        <span class="w-12 text-right" x-text="velocity + ' px/s'"></span>
+      </label>
+      <label class="flex items-center gap-2 text-sm">
+        <span>Queue:</span>
+        <input type="number" min="1" max="50" x-model.number="queueSize"
+               @input="updateQueueSize()"
+               class="w-14 bg-gray-700 border border-gray-600 rounded px-2 py-0.5 text-center" />
+      </label>
+    </div>
+  </header>
+
+  <div class="flex flex-1 overflow-hidden">
+
+    <!-- Canvas -->
+    <div class="flex-1 relative bg-gray-950 overflow-hidden">
+      <canvas x-ref="canvas" class="absolute inset-0"
+              @mousedown="onCanvasMouseDown($event)"
+              @mousemove="onCanvasMouseMove($event)"
+              @mouseup="onCanvasMouseUp($event)"
+              @mouseleave="onCanvasMouseUp($event)"></canvas>
+      <!-- Device switch indicator -->
+      <div x-show="switchIndicator" x-transition.opacity.duration.500ms
+           class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-orange-500/80 text-white px-6 py-3 rounded-lg text-lg font-bold pointer-events-none">
+        <span x-text="switchIndicator"></span>
+      </div>
+    </div>
+
+    <!-- Sidebar -->
+    <div class="w-96 bg-gray-800 border-l border-gray-700 flex flex-col shrink-0">
+
+      <!-- Controls -->
+      <div class="p-3 border-b border-gray-700 flex gap-2">
+        <button @click="start()"
+                :disabled="simState === 'running'"
+                class="flex-1 bg-green-600 hover:bg-green-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded text-sm font-medium transition-colors">
+          Start
+        </button>
+        <button @click="pause()"
+                :disabled="simState !== 'running'"
+                class="flex-1 bg-yellow-600 hover:bg-yellow-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded text-sm font-medium transition-colors">
+          Pause
+        </button>
+        <button @click="stepForward()"
+                :disabled="simState !== 'paused'"
+                class="flex-1 bg-blue-600 hover:bg-blue-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded text-sm font-medium transition-colors"
+                title="Execute one GCODE line (while paused)">
+          Step
+        </button>
+        <button @click="reset()"
+                class="flex-1 bg-red-600 hover:bg-red-500 text-white px-3 py-1.5 rounded text-sm font-medium transition-colors">
+          Reset
+        </button>
+      </div>
+
+      <!-- Devices -->
+      <div class="flex-1 overflow-y-auto p-3 space-y-3">
+        <button @click="addDevice()"
+                class="w-full border-2 border-dashed border-gray-600 hover:border-orange-500 text-gray-400 hover:text-orange-400 rounded-lg py-2 text-sm font-medium transition-colors">
+          + Add Device
+        </button>
+        <template x-for="(dev, i) in devices" :key="i">
+          <div class="device-card border border-gray-600 rounded-lg overflow-hidden"
+               :class="{ 'active-device': activeDeviceIndex === i && simState === 'running' }">
+            <!-- Device header -->
+            <div class="bg-gray-700 px-3 py-2 flex items-center justify-between gap-2">
+              <input type="text"
+                     :value="dev.name"
+                     @change="updateDeviceName(i, $event.target.value)"
+                     class="bg-transparent font-medium text-sm border-b border-transparent hover:border-gray-500 focus:border-orange-500 focus:outline-none w-24 px-0" />
+              <div class="flex items-center gap-2">
+                <label class="text-xs text-gray-400 flex items-center gap-1" title="Width">
+                  W<input type="number" min="20" max="800"
+                         :value="dev.width"
+                         @change="updateDeviceSize(i, 'width', +$event.target.value)"
+                         class="w-12 bg-gray-600 border border-gray-500 rounded px-1 py-0 text-center text-xs" />
+                </label>
+                <label class="text-xs text-gray-400 flex items-center gap-1" title="Height">
+                  H<input type="number" min="20" max="800"
+                         :value="dev.height"
+                         @change="updateDeviceSize(i, 'height', +$event.target.value)"
+                         class="w-12 bg-gray-600 border border-gray-500 rounded px-1 py-0 text-center text-xs" />
+                </label>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-gray-400"
+                      x-text="'Line ' + dev.currentLine + '/' + dev.gcodeLines.length"></span>
+                <span x-show="activeDeviceIndex === i && simState === 'running'"
+                      class="w-2 h-2 rounded-full bg-orange-400 animate-pulse"></span>
+              </div>
+            </div>
+            <!-- GCODE textarea -->
+            <textarea
+              :value="dev.gcodeText"
+              @input="updateDeviceGcode(i, $event.target.value)"
+              rows="6"
+              placeholder="Enter GCODE..."
+              class="w-full bg-gray-900 text-gray-300 p-2 border-0 resize-none focus:outline-none focus:ring-1 focus:ring-orange-500"
+            ></textarea>
+            <!-- GCODE line display -->
+            <div class="max-h-28 overflow-y-auto bg-gray-900/50 border-t border-gray-700">
+              <template x-for="(line, li) in dev.gcodeLines" :key="li">
+                <div class="gcode-line px-2 py-0.5 text-xs font-mono flex"
+                     :class="{
+                       'active': li === dev.currentLine && activeDeviceIndex === i && (simState === 'running' || simState === 'paused'),
+                       'completed': li < dev.currentLine
+                     }">
+                  <span class="w-6 text-gray-500 text-right mr-2 select-none" x-text="li + 1"></span>
+                  <span x-text="line"></span>
+                </div>
+              </template>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="simulation.js"></script>
+<script src="renderer.js"></script>
+<script src="app.js"></script>
+
+</body>
+</html>
